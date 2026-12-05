@@ -1,0 +1,20 @@
+name: Build ARM64 Dumper
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Setup Android NDK
+      uses: nttld/setup-ndk@v1
+      with:
+        ndk-version: r25c
+    - name: Compile
+      run: |
+        $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++ \
+        -std=c++17 -O2 -static -o bs_dumper bs_dumper.cpp
+    - name: Upload Binary
+      uses: actions/upload-artifact@v3
+      with:
+        name: bs_dumper_binary
+        path: bs_dumper
