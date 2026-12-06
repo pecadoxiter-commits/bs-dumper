@@ -12,7 +12,7 @@ jobs:
     - name: Compile
       run: |
         $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++ \
-        -std=c++17 -O2 -Wl,-z,max-page-size=16384 -o bs_dumper bs_dumper.cpp
+        -std=c++17 -O2 -pie -fPIE -Wl,-z,max-page-size=16384 -o bs_dumper bs_dumper.cpp
     - name: Upload Binary
       uses: actions/upload-artifact@v4
       with:
