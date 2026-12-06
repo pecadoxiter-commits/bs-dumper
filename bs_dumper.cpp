@@ -79,17 +79,32 @@ static void generate_sdk_headers(const std::vector<uint8_t>& img, const std::str
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) return 1;
-    pid_t pid = atoi(argv[1]);
-    std::string out_dir = "/sdcard/Download/bloodstrike_dump";
+    if (argc < 2) {
+        printf("[-] Usage: %s <pid>\n", argv[0]);
+        return 1;
+    }
     
+    pid_t pid = atoi(argv[1]);
+    printf("[*] Attaching to PID: %d\n", pid);
+
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/%d", pid);
+    if (access(proc_path, F_OK) == -1) {
+        printf("[-] Error: Process %d does not exist. Game closed?\n", pid);
+        return 1;
+    }
+
+    std::string out_dir = "/sdcard/Download/bloodstrike_dump";
     mkdir(out_dir.c_str(), 0777);
     chmod(out_dir.c_str(), 0777);
 
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
     FILE* f = fopen(path, "r");
-    if (!f) return 1;
+    if (!f) {
+        printf("[-] Error: Cannot open maps file.\n");
+        return 1;
+    }
     
     uint64_t base = 0, top = 0;
     char line[512];
@@ -103,16 +118,31 @@ int main(int argc, char** argv) {
     }
     fclose(f);
 
-    if (!base) return 1;
+    if (!base) {
+        printf("[-] Error: libGame.so not found. Game fully loaded?\n");
+        return 1;
+    }
+
+    printf("[+] Found libGame.so at 0x%lx. Size: 0x%lx\n", base, top - base);
+    printf("[*] Dumping...\n");
 
     std::vector<uint8_t> img;
-    if (!read_mem(pid, base, top - base, img)) return 1;
+    if (!read_mem(pid, base, top - base, img)) {
+        printf("[-] Error: Failed to read memory.\n");
+        return 1;
+    }
 
     generate_sdk_headers(img, out_dir);
     fix_elf(img);
 
     FILE* out_so = fopen((out_dir + "/libGame_dump.so").c_str(), "wb");
-    if (out_so) { fwrite(img.data(), 1, img.size(), out_so); fclose(out_so); }
+    if (out_so) { 
+        fwrite(img.data(), 1, img.size(), out_so); 
+        fclose(out_so); 
+        printf("[+] Success! Saved to %s\n", out_dir.c_str());
+    } else {
+        printf("[-] Error: Cannot write to SD card.\n");
+    }
 
     return 0;
 }
