@@ -10,24 +10,77 @@
 #include <elf.h>
 #include <sys/stat.h>
 
-static bool read_mem(pid_t pid, uint64_t addr, uint64_t size, std::vector<uint8_t>& buf) {
-    buf.resize(size);
-    struct iovec local  = { buf.data(), size };
-    struct iovec remote = { reinterpret_cast<void*>(addr), size };
-    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) == (ssize_t)size) return true;
+struct MemRange {
+    uint64_t start;
+    uint64_t end;
+};
 
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
-    uint64_t total = 0;
-    while (total < size) {
-        ssize_t n = pread64(fd, buf.data() + total, size - total, addr + total);
-        if (n <= 0) { memset(buf.data() + total, 0, size - total); break; }
-        total += n;
+static void generate_sdk_headers(const std::vector<uint8_t>& img, uint64_t base_va, const std::string& out_dir) {
+    auto* eh = reinterpret_cast<const Elf64_Ehdr*>(img.data());
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) return;
+
+    FILE* hpp = fopen((out_dir + "/sdk_offsets.hpp").c_str(), "w");
+    FILE* cs  = fopen((out_dir + "/dump.cs").c_str(), "w");
+
+    fprintf(hpp, "#pragma once\n#include <cstdint>\n\nnamespace SDK {\n");
+    fprintf(cs,  "// Blood Strike Dump generated from memory\n\n");
+
+    // Try Section Headers first
+    if (eh->e_shoff != 0 && eh->e_shnum != 0) {
+        auto* shdrs = reinterpret_cast<const Elf64_Shdr*>(img.data() + eh->e_shoff);
+        for (int i = 0; i < eh->e_shnum; i++) {
+            const Elf64_Shdr& sh = shdrs[i];
+            if (sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_SYMTAB) {
+                const Elf64_Sym* syms = (const Elf64_Sym*)(img.data() + sh.sh_offset);
+                size_t count = sh.sh_size / sizeof(Elf64_Sym);
+                const char* strtab = (const char*)(img.data() + shdrs[sh.sh_link].sh_offset);
+                for (size_t j = 0; j < count; j++) {
+                    const Elf64_Sym& sym = syms[j];
+                    if (sym.st_name == 0 || sym.st_value == 0) continue;
+                    const char* sym_name = strtab + sym.st_name;
+                    if (sym_name[0] == '_' || sym_name[0] == '\0') continue;
+                    fprintf(hpp, "    constexpr uintptr_t %s = 0x%lx;\n", sym_name, sym.st_value);
+                    fprintf(cs,  "// RVA: 0x%lx Offset: 0x%lx\nvoid %s();\n\n", sym.st_value, sym.st_value, sym_name);
+                }
+            }
+        }
+    } 
+    // Fallback: Parse PT_DYNAMIC if section headers are stripped (Common in NetEase games)
+    else {
+        auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(img.data() + eh->e_phoff);
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (phdrs[i].p_type == PT_DYNAMIC) {
+                auto* dyn = reinterpret_cast<const Elf64_Dyn*>(img.data() + phdrs[i].p_offset);
+                uint64_t symtab = 0, strtab = 0, hash = 0;
+                for (int j = 0; dyn[j].d_tag != DT_NULL; j++) {
+                    if (dyn[j].d_tag == DT_SYMTAB) symtab = dyn[j].d_un.d_ptr;
+                    if (dyn[j].d_tag == DT_STRTAB) strtab = dyn[j].d_un.d_ptr;
+                    if (dyn[j].d_tag == DT_HASH) hash = dyn[j].d_un.d_ptr;
+                }
+                if (symtab && strtab && hash) {
+                    uint64_t sym_off = symtab - base_va;
+                    uint64_t str_off = strtab - base_va;
+                    uint64_t hash_off = hash - base_va;
+                    if (sym_off < img.size() && str_off < img.size() && hash_off < img.size()) {
+                        uint32_t nchain = *(uint32_t*)(img.data() + hash_off + 4);
+                        Elf64_Sym* syms = (Elf64_Sym*)(img.data() + sym_off);
+                        const char* strs = (const char*)(img.data() + str_off);
+                        for (uint32_t k = 0; k < nchain; k++) {
+                            if (syms[k].st_name == 0 || syms[k].st_value == 0) continue;
+                            const char* name = strs + syms[k].st_name;
+                            if (!name || !*name || name[0] == '_') continue;
+                            fprintf(hpp, "    constexpr uintptr_t %s = 0x%lx;\n", name, syms[k].st_value);
+                            fprintf(cs,  "// RVA: 0x%lx Offset: 0x%lx\nvoid %s();\n\n", syms[k].st_value, syms[k].st_value, name);
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
-    close(fd);
-    return true;
+    fprintf(hpp, "}\n");
+    fclose(hpp);
+    fclose(cs);
 }
 
 static void fix_elf(std::vector<uint8_t>& img) {
@@ -40,99 +93,74 @@ static void fix_elf(std::vector<uint8_t>& img) {
         phdrs[i].p_offset = phdrs[i].p_vaddr;
         if (phdrs[i].p_filesz < phdrs[i].p_memsz) phdrs[i].p_filesz = phdrs[i].p_memsz;
     }
-    eh->e_shoff = 0;
-    eh->e_shnum = 0;
-}
-
-static void generate_sdk_headers(const std::vector<uint8_t>& img, const std::string& out_dir) {
-    auto* eh = reinterpret_cast<const Elf64_Ehdr*>(img.data());
-    if (eh->e_shoff == 0 || eh->e_shnum == 0) return;
-
-    auto* shdrs = reinterpret_cast<const Elf64_Shdr*>(img.data() + eh->e_shoff);
-    FILE* hpp = fopen((out_dir + "/sdk_offsets.hpp").c_str(), "w");
-    FILE* cs  = fopen((out_dir + "/dump.cs").c_str(), "w");
-
-    fprintf(hpp, "#pragma once\n#include <cstdint>\n\nnamespace SDK {\n");
-    fprintf(cs,  "// Blood Strike Dump generated from memory\n\n");
-
-    for (int i = 0; i < eh->e_shnum; i++) {
-        const Elf64_Shdr& sh = shdrs[i];
-        if (sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_SYMTAB) {
-            const Elf64_Sym* syms = (const Elf64_Sym*)(img.data() + sh.sh_offset);
-            size_t count = sh.sh_size / sizeof(Elf64_Sym);
-            const char* strtab = (const char*)(img.data() + shdrs[sh.sh_link].sh_offset);
-
-            for (size_t j = 0; j < count; j++) {
-                const Elf64_Sym& sym = syms[j];
-                if (sym.st_name == 0 || sym.st_value == 0) continue;
-                const char* sym_name = strtab + sym.st_name;
-                if (sym_name[0] == '_' || sym_name[0] == '\0') continue;
-                
-                fprintf(hpp, "    constexpr uintptr_t %s = 0x%lx;\n", sym_name, sym.st_value);
-                fprintf(cs,  "// RVA: 0x%lx Offset: 0x%lx\nvoid %s();\n\n", sym.st_value, sym.st_value, sym_name);
-            }
-        }
-    }
-    fprintf(hpp, "}\n");
-    fclose(hpp);
-    fclose(cs);
+    // Do not zero out section headers if they exist, so IDA can read them
+    if (eh->e_shoff == 0) eh->e_shnum = 0;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        printf("[-] Usage: %s <pid>\n", argv[0]);
-        return 1;
-    }
-    
+    if (argc < 2) return 1;
     pid_t pid = atoi(argv[1]);
-    printf("[*] Attaching to PID: %d\n", pid);
-
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/%d", pid);
-    if (access(proc_path, F_OK) == -1) {
-        printf("[-] Error: Process %d does not exist. Game closed?\n", pid);
-        return 1;
-    }
-
     std::string out_dir = "/sdcard/Download/bloodstrike_dump";
+    
     mkdir(out_dir.c_str(), 0777);
     chmod(out_dir.c_str(), 0777);
 
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
     FILE* f = fopen(path, "r");
-    if (!f) {
-        printf("[-] Error: Cannot open maps file.\n");
-        return 1;
-    }
+    if (!f) return 1;
     
-    uint64_t base = 0, top = 0;
+    std::vector<MemRange> ranges;
+    uint64_t min_addr = ~0ULL, max_addr = 0;
     char line[512];
+    
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, "libGame.so")) {
             uint64_t s, e;
             sscanf(line, "%lx-%lx", &s, &e);
-            if (!base || s < base) base = s;
-            if (e > top) top = e;
+            ranges.push_back({s, e});
+            if (s < min_addr) min_addr = s;
+            if (e > max_addr) max_addr = e;
         }
     }
     fclose(f);
 
-    if (!base) {
-        printf("[-] Error: libGame.so not found. Game fully loaded?\n");
+    if (ranges.empty()) {
+        printf("[-] Error: libGame.so not found.\n");
         return 1;
     }
 
-    printf("[+] Found libGame.so at 0x%lx. Size: 0x%lx\n", base, top - base);
-    printf("[*] Dumping...\n");
-
-    std::vector<uint8_t> img;
-    if (!read_mem(pid, base, top - base, img)) {
-        printf("[-] Error: Failed to read memory.\n");
+    uint64_t total_size = max_addr - min_addr;
+    printf("[*] Dumping %lu bytes across %zu segments...\n", total_size, ranges.size());
+    
+    std::vector<uint8_t> img(total_size, 0);
+    
+    char mem_path[64];
+    snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
+    int mem_fd = open(mem_path, O_RDONLY);
+    if (mem_fd < 0) {
+        printf("[-] Error: Cannot open /proc/pid/mem\n");
         return 1;
     }
 
-    generate_sdk_headers(img, out_dir);
+    size_t total_read = 0;
+    for (const auto& r : ranges) {
+        uint64_t size = r.end - r.start;
+        uint64_t offset = r.start - min_addr;
+        uint64_t read_bytes = 0;
+        
+        while (read_bytes < size) {
+            ssize_t n = pread64(mem_fd, img.data() + offset + read_bytes, size - read_bytes, r.start + read_bytes);
+            if (n <= 0) break;
+            read_bytes += n;
+        }
+        total_read += read_bytes;
+    }
+    close(mem_fd);
+
+    printf("[+] Read %lu / %lu bytes.\n", total_read, total_size);
+    
+    generate_sdk_headers(img, min_addr, out_dir);
     fix_elf(img);
 
     FILE* out_so = fopen((out_dir + "/libGame_dump.so").c_str(), "wb");
@@ -140,8 +168,6 @@ int main(int argc, char** argv) {
         fwrite(img.data(), 1, img.size(), out_so); 
         fclose(out_so); 
         printf("[+] Success! Saved to %s\n", out_dir.c_str());
-    } else {
-        printf("[-] Error: Cannot write to SD card.\n");
     }
 
     return 0;
